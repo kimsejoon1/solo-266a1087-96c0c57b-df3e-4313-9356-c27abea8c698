@@ -3,11 +3,12 @@
 提供：
 * ``GET /``                 演示页面；
 * ``GET /api/meta``         固定结构常量与内置样例；
-* ``POST /api/sessions``    用 token 特征 + 三卡 cap + 副本份数创建试跑会话；
+* ``POST /api/sessions``    用 token 特征 + 三卡 cap + 副本份数 + 缓冲上限创建试跑会话；
 * ``GET /api/sessions/<id>`` 读取完整状态；
 * ``POST /api/sessions/<id>/step``   推进一轮（可指定一张卡本轮暂停）；
-* ``POST /api/sessions/<id>/run``     不暂停运行到完成；
-* ``POST /api/sessions/<id>/reset``   按原配置重置进度；
+* ``POST /api/sessions/<id>/run``     不暂停运行（缓冲满致三卡空转时自动停下等领取）；
+* ``POST /api/sessions/<id>/deliver`` 模拟下游按输入顺序领取一个合成向量；
+* ``POST /api/sessions/<id>/reset``   按原配置重置进度（含缓冲与交付游标）；
 * ``POST /api/sessions/<id>/verify``  与不限额单机前向核对最大误差。
 
 会话保存在进程内存中（演示用）；核心逻辑全部在 ``moe_engine.py``，
@@ -35,6 +36,7 @@ from moe_engine import (
     MoEEngine,
     build_samples,
     evaluate_copy_budgets,
+    validate_buffer_limit,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -47,6 +49,8 @@ app.json.ensure_ascii = False  # 中文 JSON 直接输出
 
 DEFAULT_CAPS = [4, 4, 4]
 DEFAULT_COPIES = 4
+# 页面缓冲上限输入框的初始值（仅前端默认；后端缺省为不限流，见 _client_buffer_limit）。
+DEFAULT_BUFFER_LIMIT = 4
 
 # sid -> {"engine": MoEEngine, "whatif": list[dict]}
 SESSIONS: dict[str, dict[str, Any]] = {}
@@ -81,6 +85,12 @@ def _client_copies(body: dict[str, Any]) -> int:
     if float(total) != int(total) or int(total) not in COPY_BUDGETS:
         raise ConfigError("专家权重总份数只能是 4、5 或 6")
     return int(total)
+
+
+def _client_buffer_limit(body: dict[str, Any], batch: int) -> int:
+    # 缺省不限制（容量=批大小），保持“纯派发演示”的既有口径与旧测试行为；
+    # 页面配置区提供独立的缓冲上限输入，需要背压演示时显式调小。
+    return validate_buffer_limit(body.get("buffer_limit", batch), batch)
 
 
 def _payload(rec: dict[str, Any], sid: str) -> dict[str, Any]:
@@ -129,8 +139,10 @@ def meta():
         "copy_budgets": list(COPY_BUDGETS),
         "max_batch": MAX_BATCH,
         "max_cap": MAX_CAP,
+        "max_buffer": MAX_BATCH,
         "default_pair_caps": DEFAULT_CAPS,
         "default_total_copies": DEFAULT_COPIES,
+        "default_buffer_limit": DEFAULT_BUFFER_LIMIT,
         "samples": list(samples.values()),
     })
 
@@ -153,9 +165,12 @@ def create_session():
 
     caps = _client_caps(body)
     total_copies = _client_copies(body)
+    # 先确认批次大小，再校验缓冲上限（合法范围 1~batch）。
+    batch = len(features)
+    buffer_limit = _client_buffer_limit(body, batch)
 
     # 引擎构造即完成校验、门控路由、副本规划与任务分片（不执行专家网络）。
-    eng = MoEEngine(features, caps, total_copies)
+    eng = MoEEngine(features, caps, total_copies, buffer_limit=buffer_limit)
     whatif = evaluate_copy_budgets(eng.x, caps)
 
     sid = uuid.uuid4().hex[:12]
@@ -194,8 +209,40 @@ def step_session(sid: str):
 def run_session(sid: str):
     with SESSION_LOCK:
         rec = _get_record(sid)
-        rec["engine"].run_all()
-        return jsonify({"state": _payload(rec, sid)})
+        eng: MoEEngine = rec["engine"]
+        stalled = False
+        while not eng.done:
+            report = eng.step()
+            if report["processed"] == 0:
+                # 三卡都被满额缓冲卡住：必须等下游领取后才能继续，主动停下。
+                stalled = True
+                break
+        payload = _payload(rec, sid)
+        payload["backpressure_stalled"] = stalled
+        return jsonify({"state": payload})
+
+
+@app.post("/api/sessions/<sid>/deliver")
+def deliver_session(sid: str):
+    """模拟下游按原输入顺序领取一个合成向量（每位置仅一次）。"""
+    with SESSION_LOCK:
+        rec = _get_record(sid)
+        eng: MoEEngine = rec["engine"]
+        result = eng.deliver_one()
+        # 向量在 JSON 中按展示精度舍入；原始精度以引擎 y 为准（核对端点仍按 float64 比对）。
+        response = {
+            "status": result["status"],
+            "position": result["position"],
+            "vector": (
+                None if result["vector"] is None
+                else [round(float(v), 6) for v in result["vector"]]
+            ),
+            "seq": result.get("seq"),
+            "round_synthesized": result.get("round_synthesized"),
+            "buffer": result["buffer"],
+            "state": _payload(rec, sid),
+        }
+        return jsonify(response)
 
 
 @app.post("/api/sessions/<sid>/reset")
@@ -203,7 +250,9 @@ def reset_session(sid: str):
     with SESSION_LOCK:
         rec = _get_record(sid)
         old = rec["engine"]
-        eng = MoEEngine(old.x, old.caps, old.total_copies)
+        eng = MoEEngine(
+            old.x, old.caps, old.total_copies, buffer_limit=old.buffer_limit
+        )
         rec["engine"] = eng
         rec["whatif"] = evaluate_copy_budgets(eng.x, eng.caps)
         return jsonify({"state": _payload(rec, sid)})
@@ -223,6 +272,12 @@ def verify_session(sid: str):
             "total_tokens": eng.b,
             "executed_tasks": len(eng.executed_ids),
             "total_tasks": eng.total_tasks,
+            "delivered_tokens": eng.next_deliver,
+            "all_delivered_once": (
+                eng.next_deliver == eng.b
+                and len(eng.delivery_log) == eng.b
+                and sorted(r["position"] for r in eng.delivery_log) == list(range(eng.b))
+            ),
         })
 
 

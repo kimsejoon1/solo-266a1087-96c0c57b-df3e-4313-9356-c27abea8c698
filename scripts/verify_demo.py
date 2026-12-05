@@ -37,6 +37,14 @@ def hr(title: str) -> None:
     print("=" * 78)
 
 
+def _buffer_rejected(features, bad_limit) -> bool:
+    try:
+        M.MoEEngine(features, [3, 3, 3], 4, buffer_limit=bad_limit)
+    except M.ConfigError:
+        return True
+    return False
+
+
 def main() -> int:
     print(f"Python {sys.version.split()[0]} | NumPy {np.__version__}")
     samples = M.build_samples()
@@ -193,6 +201,142 @@ def main() -> int:
     resp = client.post("/api/sessions/missing/step", json={})
     check("未知会话返回 404", resp.status_code == 404)
 
+    # ------------------------------------------------------------------ F
+    hr("F. 下游背压与按序交付（缓冲上限=2：占位/满额/等待/领取/队首不阻塞）")
+    mini = samples["mini"]["features"]
+    eng_f = M.MoEEngine(mini, [3, 3, 3], 4, buffer_limit=2)
+    check("缓冲上限校验：0/超界/小数均拒绝",
+          all(_buffer_rejected(mini, bad) for bad in (0, 9, 2.5)) and
+          M.MoEEngine(mini, [3, 3, 3], 4, buffer_limit=1).buffer_limit == 1)
+
+    r1 = eng_f.step()
+    print(f"R1 新占位位置={r1['newly_admitted_tokens']} 缓冲={r1['buffer']['used']}/{r1['buffer']['limit']} "
+          f"背压跳过槽位={r1['blocked_by_buffer']} 新合成={r1['newly_completed_tokens']}")
+    check("首批占位严格为输入前缀 [0,1]", r1["newly_admitted_tokens"] == [0, 1])
+    check("首个贡献执行起即占席（缓冲用满 2 席）",
+          eng_f.buffer_used() == 2 and eng_f.admitted[:2] == [True, True])
+
+    # 推进到三卡被满额缓冲卡住
+    stall_round = None
+    for _ in range(20):
+        rr = eng_f.step()
+        # 每轮每卡不超 cap；占位恒为前缀；占用不超限
+        if any(cr["processed"] > cr["cap"] for cr in rr["cards"]):
+            break
+        if eng_f.admitted != [True] * eng_f.next_admit + [False] * (eng_f.b - eng_f.next_admit):
+            break
+        if eng_f.buffer_used() > 2:
+            break
+        if rr["processed"] == 0:
+            stall_round = rr
+            break
+    check("满额后出现整轮空转（三卡等下游领取）", stall_round is not None,
+          f"stall at R{stall_round['round'] if stall_round else '-'}")
+    check("空转轮标记 stalled_cards 且不执行任何任务",
+          stall_round is not None and stall_round["processed"] == 0
+          and bool(stall_round["stalled_cards"]))
+    executed_snapshot = list(eng_f.executed_ids)
+    eng_f.step()
+    check("空转不重算已完成贡献（任务 id 序列不变）",
+          eng_f.executed_ids[: len(executed_snapshot)] == executed_snapshot)
+
+    # 队首未合成时的 waiting（新会话、未推进即领取）
+    eng_wait = M.MoEEngine(mini, [3, 3, 3], 4, buffer_limit=8)
+    w = eng_wait.deliver_one()
+    check("队首未合成 -> waiting 且状态不变",
+          w["status"] == "waiting" and w["position"] == 0 and eng_wait.next_deliver == 0)
+
+    # 完整交付闭环：交替领取/推进，逐向量比对单机参考
+    ref_y = eng_f.reference_output()
+    delivered_positions: list[int] = []
+    for _ in range(200):
+        res = eng_f.deliver_one()
+        if res["status"] == "exhausted":
+            break
+        if res["status"] == "waiting":
+            while not eng_f.token_done[eng_f.next_deliver] and not eng_f.done:
+                if eng_f.step()["processed"] == 0:
+                    break
+            continue
+        delivered_positions.append(res["position"])
+        dvec = float(np.max(np.abs(res["vector"] - ref_y[res["position"]])))
+        if dvec >= 1e-12:
+            check(f"领取位置 #{res['position']} 向量与单机前向一致", False, f"diff={dvec}")
+    while not eng_f.done:
+        if eng_f.step()["processed"] == 0:
+            break
+    while True:
+        res = eng_f.deliver_one()
+        if res["status"] == "exhausted":
+            break
+        if res["status"] == "waiting":
+            while not eng_f.token_done[eng_f.next_deliver] and not eng_f.done:
+                if eng_f.step()["processed"] == 0:
+                    break
+            continue
+        delivered_positions.append(res["position"])
+    check("8 个位置严格按输入顺序各交付一次",
+          delivered_positions == list(range(8)), str(delivered_positions))
+    check("交付完成后缓冲全部释放", eng_f.buffer_used() == 0)
+    check("交付完整性 all_delivered_once=True",
+          eng_f.to_dict()["integrity"]["all_delivered_once"])
+    check("背压全程结束后输出仍与单机前向一致（<1e-12）",
+          eng_f.done and eng_f.final_diff < 1e-12, f"diff={eng_f.final_diff}")
+
+    # 队首不被挤占：缓冲=1 时，未领走 #0 前任何靠后位置都不能占位
+    eng_hol = M.MoEEngine(skewed, [4, 4, 4], 4, buffer_limit=1)
+    for _ in range(10):
+        rep = eng_hol.step()
+        if rep["processed"] == 0:
+            break
+    hol_ok = eng_hol.admitted[0] and not any(eng_hol.admitted[1:]) and eng_hol.next_admit == 1
+    check("缓冲=1：靠后位置无法越过队首占位", hol_ok)
+    r = eng_hol.deliver_one()
+    if r["status"] == "delivered":
+        if not eng_hol.done:
+            eng_hol.step()
+        check("领走队首后下一个准入位置恰为 #1",
+              eng_hol.admitted[1] and eng_hol.next_admit == 2)
+
+    # 暂停卡恢复 + 下游继续领取：靠后位置不卡住队首
+    eng_pr = M.MoEEngine(skewed, [3, 3, 3], 4, buffer_limit=4)
+    eng_pr.step(paused_card=0)
+    order: list[int] = []
+    for _ in range(300):
+        if not eng_pr.done:
+            eng_pr.step()
+        res = eng_pr.deliver_one()
+        if res["status"] == "delivered":
+            order.append(res["position"])
+        elif res["status"] == "exhausted":
+            break
+    while not eng_pr.done:
+        if eng_pr.step()["processed"] == 0:
+            break
+    while True:
+        res = eng_pr.deliver_one()
+        if res["status"] == "exhausted":
+            break
+        if res["status"] == "waiting":
+            while not eng_pr.token_done[eng_pr.next_deliver] and not eng_pr.done:
+                if eng_pr.step()["processed"] == 0:
+                    break
+            continue
+        order.append(res["position"])
+    check("暂停恢复+持续领取：24 位置按序交付、无队首阻塞",
+          order == list(range(24)) and eng_pr.final_diff < 1e-12,
+          f"rounds={eng_pr.round_no}, diff={eng_pr.final_diff}")
+
+    # HTTP 交付端点
+    rr = client.post("/api/sessions", json={
+        "sample_id": "mini", "pair_caps": [3, 3, 3], "total_copies": 4, "buffer_limit": 2})
+    sid_f = rr.get_json()["state"]["session_id"]
+    w = client.post(f"/api/sessions/{sid_f}/deliver").get_json()
+    check("HTTP 未推进即领取 -> waiting #0", w["status"] == "waiting" and w["position"] == 0)
+    bad = client.post("/api/sessions", json={"sample_id": "mini", "buffer_limit": 99})
+    check("HTTP 非法缓冲上限 -> 400 中文错误",
+          bad.status_code == 400 and "缓冲" in bad.get_json()["error"])
+
     # ------------------------------------------------------------------ E
     hr("E. 结果汇总")
     passed = sum(1 for _, ok, _ in CHECKS if ok)
@@ -204,7 +348,8 @@ def main() -> int:
                 print(f"  FAILED: {name} {detail}")
         return 1
     print("\n✅ 全部实测检查通过：倾斜派发可见、副本收益可量化、暂停恢复只补未完成贡献、"
-          "最终输出与不限额单机前向一致、Flask API 与页面资源正常。")
+          "下游背压下按序占位/领取且队首不阻塞、每位置恰好交付一次且与单机前向一致、"
+          "Flask API 与页面资源正常。")
     return 0
 
 

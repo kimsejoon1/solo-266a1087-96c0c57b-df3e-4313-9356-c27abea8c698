@@ -63,7 +63,7 @@ top-2 pair 负载: [20, 8, 4, 16]  （总任务 48）
 总轮数 = 6（无暂停基线 5，暂停一轮后 +1）
 各卡累计处理 = [20, 12, 16]（基线 [20, 12, 16]）
 与单机参考最大绝对误差 = 0.000e+00
-贡献完整性 = {'total_tasks': 48, 'executed': 48, 'unique_executed': 48, 'no_duplicate': True, 'complete': True, 'all_once': True}
+贡献完整性 = {'total_tasks': 48, 'executed': 48, 'unique_executed': 48, 'no_duplicate': True, 'complete': True, 'all_once': True, 'all_delivered_once': False}
   [PASS] 暂停恢复后整批完成
   [PASS] 总轮数恰为基线 +1（暂停损失一轮不可被其他卡补算） — 6 vs 5
   [PASS] 各卡分工总量与无暂停基线完全一致 — [20, 12, 16] vs [20, 12, 16]
@@ -80,7 +80,7 @@ top-2 pair 负载: [20, 8, 4, 16]  （总任务 48）
   [PASS] GET /api/meta 200 且含 3 个样例
   [PASS] GET / 页面 200
   [PASS] 静态 JS/CSS 可访问
-  [PASS] POST /api/sessions 200 — {"state":{"b":24,"card_copy_count":{"0":1,"1":2,"2":1},"card_experts":{"0":[0],"1":[1,2],"2":[3]},"card_totals":[0,0,0],"dim":8,"done":false,"expert_arch":{"activation":"relu","hidden":16,"input":8,"o
+  [PASS] POST /api/sessions 200 — {"state":{"b":24,"buffer":{"admitted":[],"all_delivered":false,"delivered":[],"free":24,"full":false,"limit":24,"next_admit":0,"next_deliver":0,"synthesized_pending":[],"used":0},"card_copy_count":{"0
   [PASS] API 暂停步进：R1 卡0=0
   [PASS] API 正常步进 body={'pause_card': None} -> 200
   [PASS] API 正常步进 body={} -> 200
@@ -91,8 +91,29 @@ top-2 pair 负载: [20, 8, 4, 16]  （总任务 48）
   [PASS] 未知会话返回 404
 
 ==============================================================================
+  F. 下游背压与按序交付（缓冲上限=2：占位/满额/等待/领取/队首不阻塞）
+==============================================================================
+  [PASS] 缓冲上限校验：0/超界/小数均拒绝
+R1 新占位位置=[0, 1] 缓冲=2/2 背压跳过槽位=5 新合成=[0, 1]
+  [PASS] 首批占位严格为输入前缀 [0,1]
+  [PASS] 首个贡献执行起即占席（缓冲用满 2 席）
+  [PASS] 满额后出现整轮空转（三卡等下游领取） — stall at R2
+  [PASS] 空转轮标记 stalled_cards 且不执行任何任务
+  [PASS] 空转不重算已完成贡献（任务 id 序列不变）
+  [PASS] 队首未合成 -> waiting 且状态不变
+  [PASS] 8 个位置严格按输入顺序各交付一次 — [0, 1, 2, 3, 4, 5, 6, 7]
+  [PASS] 交付完成后缓冲全部释放
+  [PASS] 交付完整性 all_delivered_once=True
+  [PASS] 背压全程结束后输出仍与单机前向一致（<1e-12） — diff=0.0
+  [PASS] 缓冲=1：靠后位置无法越过队首占位
+  [PASS] 领走队首后下一个准入位置恰为 #1
+  [PASS] 暂停恢复+持续领取：24 位置按序交付、无队首阻塞 — rounds=22, diff=0.0
+  [PASS] HTTP 未推进即领取 -> waiting #0
+  [PASS] HTTP 非法缓冲上限 -> 400 中文错误
+
+==============================================================================
   E. 结果汇总
 ==============================================================================
-检查项：31 通过 / 0 失败（共 31 项）
+检查项：47 通过 / 0 失败（共 47 项）
 
-✅ 全部实测检查通过：倾斜派发可见、副本收益可量化、暂停恢复只补未完成贡献、最终输出与不限额单机前向一致、Flask API 与页面资源正常。
+✅ 全部实测检查通过：倾斜派发可见、副本收益可量化、暂停恢复只补未完成贡献、下游背压下按序占位/领取且队首不阻塞、每位置恰好交付一次且与单机前向一致、Flask API 与页面资源正常。

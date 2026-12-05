@@ -93,6 +93,15 @@
           <p class="hint">硬约束：4 个专家各至少驻留 1 份；每张卡最多驻留 2 份。规划器按门控负载枚举最优驻留与分片。</p>
         </div>
 
+        <div class="copies-block">
+          <div class="field-label" for="bufferNum">下游结果缓冲上限（占席数，1～批 token 数）</div>
+          <div class="buffer-input-row">
+            <input type="range" id="bufferRange" min="1" max="24" step="1" value="4" aria-label="缓冲上限滑块">
+            <input type="number" id="bufferNum" class="cap-num" min="1" max="64" step="1" value="4" aria-label="缓冲上限数字">
+            <span class="hint" id="bufferHint">一个 token 从首个贡献起占一席，下游领走后才释放</span>
+          </div>
+        </div>
+
         <button id="applyBtn" class="btn btn-primary btn-block btn-lg" type="button">应用配置并重建试跑</button>
         <p id="configSummary" class="config-summary">正在初始化…</p>
       </div>
@@ -129,6 +138,35 @@
     </div>
     <div id="pauseBanner" class="pause-banner" hidden></div>
     <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。</p>
+  </section>
+
+  <!-- ②·5 下游背压与按序交付 -->
+  <section class="card delivery-card" id="deliveryCard">
+    <div class="card-h">
+      <h2>⏬ 下游模拟 · 结果缓冲与按序交付（背压控制）</h2>
+      <span class="hint">每次按原输入顺序领取一个向量；队首未合成则等待，每个位置只交付一次</span>
+    </div>
+    <div class="delivery-grid">
+      <div class="buffer-gauge-col">
+        <div class="buffer-gauge-head">
+          <span class="field-label" style="margin:0">缓冲占用</span>
+          <span class="buffer-count"><b id="bufferUsed">0</b> / <span id="bufferLimit">0</span> 席</span>
+        </div>
+        <div class="buffer-track"><div id="bufferFill" class="buffer-fill"></div></div>
+        <div class="buffer-meta" id="bufferMeta"></div>
+        <div class="buffer-positions" id="bufferPositions"></div>
+      </div>
+      <div class="deliver-action-col">
+        <div class="deliver-cursors" id="deliverCursors"></div>
+        <button id="deliverBtn" class="btn btn-success btn-lg btn-block" type="button">📥 下游领取下一个位置（按输入顺序）</button>
+        <div id="deliverResult" class="deliver-result">尚未领取。</div>
+      </div>
+    </div>
+    <p class="hint control-hint">
+      语义：token 从<b>首个专家贡献被执行</b>起占用一个缓冲位；合成完成后该位继续占用，直到这里被领走才释放。
+      缓冲满时各卡仍在每轮上限内补齐<b>已占位 token</b> 的贡献，新 token 的任务跳过并留队；
+      名额严格按输入顺序发放，暂停卡恢复后靠后位置也不会挤占队首。
+    </p>
   </section>
 
   <!-- ③ 概览三栏 -->
@@ -176,7 +214,9 @@
             <th>模拟卡 2</th>
             <th>本轮 pair</th>
             <th>累计贡献</th>
+            <th>新占位位置</th>
             <th>新合成位置</th>
+            <th>轮末缓冲</th>
           </tr>
         </thead>
         <tbody id="roundTbody"></tbody>
@@ -189,7 +229,7 @@
   <section class="card">
     <div class="card-h">
       <h2>⑥ 每个输入位置的门控合成输出</h2>
-      <span class="hint">两个 top-2 专家结果一收齐即加权合成并显示</span>
+      <span class="hint">两个 top-2 专家结果一收齐即加权合成；状态含 等待派发 / 已占位 / 已合成待领取 / 已领取</span>
     </div>
     <div id="tokenGrid" class="token-grid"></div>
   </section>
@@ -220,6 +260,13 @@
         <li>总份数 C∈{4,5,6} 满足：4 专家各 ≥1 份、每卡 ≤2 份、同卡不重复同一专家。规划器枚举全部合法方案，按路由负载与各卡 cap 做“任务水位填充”代理评分，选瓶颈轮数最小的方案（平局确定性排序）。</li>
         <li>某专家有多份副本时，其 pair 任务在建会话时均衡归属到具体卡；每轮每张卡最多处理 cap 个任务，卡内按驻留专家轮转公平取任务。</li>
         <li>暂停仅作用于指定卡的一个轮次；任务留在该卡队列，恢复后继续。任务 id 全局唯一，执行一次、入账一次。</li>
+      </ul>
+      <h3>下游背压与按序交付</h3>
+      <ul>
+        <li>缓冲上限可配（1～批 token 数）。token 从<b>首个专家贡献被执行</b>起占一个缓冲位，合成后仍占用，直到下游按原输入顺序领走才释放。</li>
+        <li>缓冲满时，各卡本轮仍在各自 cap 内补齐<b>已占位 token</b> 的剩余贡献；尚未占位 token 的任务跳过并留在队列（轮次表记为“缓冲背压空转”）。</li>
+        <li>缓冲名额严格按输入顺序发放（已占位集合恒为输入前缀），暂停卡恢复、下游继续领取后，靠后位置不可能占满名额卡住队首。</li>
+        <li>每次领取只交付一个位置；队首未合成时返回等待；每个位置仅交付一次，交付向量与不限额单机前向逐分量一致。</li>
       </ul>
       <h3>如何运行</h3>
       <ul>

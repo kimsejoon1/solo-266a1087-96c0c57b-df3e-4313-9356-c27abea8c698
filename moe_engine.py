@@ -18,11 +18,19 @@
   已完成贡献绝不重算。
 * 每个任务（一个 token 的一个 top-2 专家）只执行一次；某 token 的两个贡献一收齐，
   立即按门控权重合成。最终输出与 :func:`reference_forward` 的不限额单机前向一致。
+* 下游背压（结果缓冲）：会话可设缓冲上限 ``buffer_limit``（1~B，默认 B 即不背压）。
+  一个 token 从**首个专家贡献被执行**起就占一个缓冲位（占位），合成完成后该位继续占用，
+  直到下游按原输入顺序调用 :meth:`MoEEngine.deliver_one` 领走才释放。缓冲满时，各卡本轮
+  仍在各自 cap 内继续执行**已占位 token** 的剩余贡献；只有“尚未占位的新 token”的任务会被
+  跳过（计入 ``blocked_by_buffer``），任务留在队列等下一轮。
+* 按序准入、杜绝队首阻塞：缓冲空位只按 token 输入顺序发放（下一个可准入位置
+  ``next_admit`` 单调递增）。因此暂停卡恢复、下游继续领取后，靠后的位置不可能越过队首
+  占满名额；队首未合成时下游 :meth:`~MoEEngine.deliver_one` 返回等待，绝不乱序交付。
+  每个位置最多被领走一次，领取到的向量与单机前向对应位置逐分量一致。
 """
 
 from __future__ import annotations
 
-from collections import deque
 from itertools import combinations, product
 from dataclasses import dataclass
 from typing import Any
@@ -40,6 +48,7 @@ MAX_COPIES_PER_CARD = 2
 COPY_BUDGETS = (4, 5, 6)
 MAX_BATCH = 64
 MAX_CAP = 24
+MAX_BUFFER = MAX_BATCH
 
 GATE_SEED = 20261205
 GATE_TEMPERATURE = 1.6   # top-2 门控权重 softmax 温度（只影响权重，不影响 top-2 选择）
@@ -249,6 +258,20 @@ def validate_copies(total: Any) -> int:
     return int(total)
 
 
+def validate_buffer_limit(limit: Any, batch: int) -> int:
+    """结果缓冲上限：1~batch 的整数；None 表示不背压（取 batch）。"""
+    if limit is None:
+        return int(batch)
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+        raise ConfigError("缓冲上限必须是整数")
+    if float(limit) != int(limit):
+        raise ConfigError("缓冲上限必须是整数")
+    iv = int(limit)
+    if not (1 <= iv <= batch):
+        raise ConfigError(f"缓冲上限需在 1~当前批 token 数（{batch}）之间，当前为 {iv}")
+    return iv
+
+
 # ----------------------------------------------------------------------------
 # 副本分片与放置规划
 # ----------------------------------------------------------------------------
@@ -380,6 +403,7 @@ class MoEEngine:
         features: Any,
         pair_caps: list[int],
         total_copies: int,
+        buffer_limit: int | None = None,
         gate: tuple[np.ndarray, np.ndarray] | None = None,
         expert_params: list[tuple[np.ndarray, ...]] | None = None,
     ) -> None:
@@ -387,6 +411,8 @@ class MoEEngine:
         self.b = int(self.x.shape[0])
         self.caps = validate_caps(pair_caps)
         self.total_copies = validate_copies(total_copies)
+        # 缓冲上限在特征维度确认后校验；默认 B 表示整批都能同时占位（不产生背压）。
+        self.buffer_limit = validate_buffer_limit(buffer_limit, self.b)
 
         self.gate_w, self.gate_b = gate if gate is not None else make_gate()
         self.expert_params = expert_params if expert_params is not None else make_expert_params()
@@ -403,14 +429,27 @@ class MoEEngine:
         self.card_copy_count = {c: len(self.card_experts[c]) for c in range(N_CARDS)}
 
         # 每个 (卡, 专家) 一条待办队列；任务按全局均衡归属规则落到唯一卡。
-        self.card_queues: dict[tuple[int, int], deque[int]] = {
-            (c, e): deque() for c in range(N_CARDS) for e in self.card_experts[c]
+        # 背压下队首任务可能因缓冲满而暂时不可执行，需要在队列内部跳过，故用 list。
+        self.card_queues: dict[tuple[int, int], list[int]] = {
+            (c, e): [] for c in range(N_CARDS) for e in self.card_experts[c]
         }
 
         # 每个 token 的两个贡献槽（按 top2 rank 固定）。
         self.contrib: list[list[dict[str, Any] | None]] = [[None, None] for _ in range(self.b)]
         self.token_done = [False] * self.b
         self.y = np.zeros_like(self.x, dtype=np.float64)
+
+        # ---- 下游背压：结果缓冲与按序交付状态 ----
+        # admitted[i]：token i 是否已占位（首个贡献被执行即 True，交付后仍为 True）。
+        self.admitted = [False] * self.b
+        # 下一个允许占位的输入位置：缓冲空位只按输入顺序发放，杜绝队首被靠后位置挤掉。
+        self.next_admit = 0
+        # delivered[i]：token i 的合成向量是否已被下游领走（每个位置至多一次）。
+        self.delivered = [False] * self.b
+        # 下一个应交付位置（严格按输入顺序）。
+        self.next_deliver = 0
+        # 已交付向量存档（原始 float64，未做展示用舍入），供测试与核对复用。
+        self.delivery_log: list[dict[str, Any]] = []
 
         # 先按 token/rank 顺序建任务，再用与规划代理相同的水位填充规则定归属卡。
         self.tasks: list[Task] = []
@@ -452,6 +491,28 @@ class MoEEngine:
     def done(self) -> bool:
         return len(self.executed_ids) == self.total_tasks
 
+    def buffer_used(self) -> int:
+        """当前缓冲占用：已占位但尚未被下游领走的 token 数。"""
+        return sum(1 for i in range(self.b) if self.admitted[i] and not self.delivered[i])
+
+    def buffer_summary(self) -> dict[str, Any]:
+        used = self.buffer_used()
+        return {
+            "limit": self.buffer_limit,
+            "used": used,
+            "free": self.buffer_limit - used,
+            "full": used >= self.buffer_limit,
+            "next_admit": self.next_admit,
+            "next_deliver": self.next_deliver,
+            "admitted": [i for i in range(self.b) if self.admitted[i]],
+            "delivered": [i for i in range(self.b) if self.delivered[i]],
+            "synthesized_pending": [
+                i for i in range(self.b)
+                if self.token_done[i] and not self.delivered[i]
+            ],
+            "all_delivered": self.next_deliver >= self.b,
+        }
+
     def reference_output(self) -> np.ndarray:
         if self._ref_y is None:
             self._ref_y, _, _, _ = reference_forward(
@@ -470,21 +531,58 @@ class MoEEngine:
         return {c: out[c] for c in range(N_CARDS)}
 
     # -- 调度 ----------------------------------------------------------------
-    def _pick_task(self, card: int) -> tuple[int | None, int | None]:
-        """卡内轮转挑选一个待办任务：从轮转指针起找第一个队列非空的驻留专家。"""
+    def _admit_in_order(self) -> int | None:
+        """缓冲有空位时，按输入顺序把最靠前的未占位 token 准入缓冲。
+
+        准入与具体由哪张卡执行解耦：已占位 token 的任务随时可算（计算顺序不受限），
+        但缓冲名额始终只发给当前最靠前的未占位位置，因此已占位集合永远是输入前缀，
+        靠后的位置不可能越过队首占满名额。返回本次准入的位置（无空位/全部已准入时为 None）。
+        """
+        if self.next_admit >= self.b or self.buffer_used() >= self.buffer_limit:
+            return None
+        pos = self.next_admit
+        self.admitted[pos] = True
+        self.next_admit += 1
+        return pos
+
+    def _is_runnable(self, tid: int) -> bool:
+        """任务此刻能否执行：其 token 已占位即可；未占位 token 的任务需先通过
+        :meth:`_admit_in_order` 拿到缓冲名额（名额按输入顺序发放）。"""
+        return self.admitted[self.tasks[tid].token]
+
+    def _pick_task(self, card: int) -> tuple[int | None, int | None, bool]:
+        """卡内轮转挑选一个**当前可执行**任务。
+
+        从轮转指针起遍历该卡驻留专家；每条队列跳过尚未占位 token 的任务
+        （这些任务留在队列原位），取第一个已占位 token 的任务。
+
+        返回 ``(task_id, expert_index, blocked)``；``blocked=True`` 表示该卡还有
+        待办任务、但全部属于尚未占位的 token（缓冲满，本 slot 只能空转）。
+        """
         experts = self.card_experts[card]
         n = len(experts)
+        if n == 0:
+            # 合法驻留方案下个别卡可能没有任何专家副本（如总份数少、卡数多）。
+            return None, None, False
         start = self._rr_pointer[card] % n
+        has_pending = False
         for step_i in range(n):
             idx = (start + step_i) % n
             e = experts[idx]
             q = self.card_queues[(card, e)]
-            if q:
-                return q[0], idx
-        return None, None
+            for tid in q:
+                has_pending = True
+                if self._is_runnable(tid):
+                    return tid, idx, False
+        return None, (None if not has_pending else start), has_pending
 
     def step(self, paused_card: int | None = None) -> dict[str, Any]:
-        """推进恰好一轮。``paused_card`` 为 0/1/2 时该卡本轮不执行任何任务。"""
+        """推进恰好一轮。``paused_card`` 为 0/1/2 时该卡本轮不执行任何任务。
+
+        缓冲背压在本轮内的行为：满额时未占位 token 的任务被跳过（留在原队列，
+        计入 ``blocked_by_buffer``），各卡仍在 cap 内补齐**已占位 token** 的贡献；
+        缓冲空位只按输入顺序发放，靠后位置不可能越过队首占位。
+        """
         if self.done:
             raise EngineFinished("全部 token-专家贡献均已完成，无需再推进")
         if paused_card is not None and (
@@ -497,6 +595,7 @@ class MoEEngine:
         rno = self.round_no
         card_reports: list[dict[str, Any]] = []
         newly_done: list[int] = []
+        round_admitted: set[int] = set()
 
         for c in range(N_CARDS):
             experts_on_card = self.card_experts[c]
@@ -507,26 +606,39 @@ class MoEEngine:
                     "remaining": self.queue_lengths()[c],
                     "per_expert": {str(e): 0 for e in experts_on_card},
                     "tasks": [],
+                    "blocked_by_buffer": 0,
+                    "stalled": False,
                 })
                 continue
 
             cap = self.caps[c]
             processed = 0
+            blocked_slots = 0
             per_expert = {str(e): 0 for e in experts_on_card}
             task_records: list[dict[str, Any]] = []
 
             for _slot in range(cap):
-                tid, idx = self._pick_task(c)
-                if tid is None or idx is None:
+                # 先按输入顺序补发缓冲名额：只要还有空位就持续准入，直到填满或全部已占位。
+                while self._admit_in_order() is not None:
+                    round_admitted.add(self.next_admit - 1)
+                tid, idx, blocked = self._pick_task(c)
+                if tid is None:
+                    # 还有任务但全部被缓冲挡住：本 slot 空转；本轮内不会有领取事件，
+                    # 缓冲状态不会再变，该卡本轮后续 slot 同样只能空转。
+                    if blocked:
+                        blocked_slots += cap - _slot
                     break
+                assert idx is not None
                 e = experts_on_card[idx]
                 q = self.card_queues[(c, e)]
-                assert q[0] == tid
-                q.popleft()
+                q.remove(tid)
                 self._rr_pointer[c] = (idx + 1) % len(experts_on_card)
 
                 task = self.tasks[tid]
                 assert task.home_card == c
+                # 能被挑中的任务，其 token 必然已在缓冲中占位（首个贡献执行起占席）。
+                assert self.admitted[task.token]
+
                 vec = expert_forward(self.expert_params[task.expert], self.x[task.token])
                 norm = float(np.linalg.norm(vec))
 
@@ -571,10 +683,14 @@ class MoEEngine:
                     self.token_done[task.token] = True
                     newly_done.append(task.token)
 
+            # 该卡仍有待办却一个任务都没能执行 -> 本轮被缓冲背压卡住（等下游领取）。
+            stalled = processed == 0 and self.queue_lengths()[c] > 0
             card_reports.append({
                 "card": c, "cap": cap, "processed": processed,
                 "paused": False, "remaining": self.queue_lengths()[c],
                 "per_expert": per_expert, "tasks": task_records,
+                "blocked_by_buffer": blocked_slots,
+                "stalled": stalled,
             })
 
         if self.done:
@@ -588,17 +704,75 @@ class MoEEngine:
             "cumulative_done": len(self.executed_ids),
             "total_tasks": self.total_tasks,
             "newly_completed_tokens": newly_done,
+            "newly_admitted_tokens": sorted(round_admitted),
+            "blocked_by_buffer": sum(cr["blocked_by_buffer"] for cr in card_reports),
+            "stalled_cards": [cr["card"] for cr in card_reports if cr["stalled"]],
             "completed_tokens": sum(self.token_done),
+            "buffer": self.buffer_summary(),
             "done": self.done,
         }
         self.rounds.append(report)
         return report
 
     def run_all(self) -> MoEEngine:
-        """不暂停，连续推进到整批完成。"""
+        """连续推进到整批贡献完成。
+
+        若某一轮三卡都被缓冲背压卡住（零任务执行），说明必须等下游领取才能继续，
+        此时主动停下并返回，避免在满额缓冲上空转；调用方领取若干向量后可再次调用。
+        """
         while not self.done:
-            self.step()
+            report = self.step()
+            if report["processed"] == 0:
+                break
         return self
+
+    # -- 下游按序交付 --------------------------------------------------------
+    def deliver_one(self) -> dict[str, Any]:
+        """模拟下游领取：严格按原输入顺序交付**一个**合成向量。
+
+        * 轮到的位置尚未合成 -> 返回 ``status="waiting"``，缓冲状态不变；
+        * 已合成 -> 交付该向量（每个位置仅一次）并释放其缓冲位，返回 ``status="delivered"``；
+        * 全部位置已领走 -> 返回 ``status="exhausted"``。
+
+        交付的向量直接取自引擎合成结果 :attr:`y`，与单机参考前向同口径、同累加顺序。
+        """
+        if self.next_deliver >= self.b:
+            return {
+                "status": "exhausted",
+                "position": None,
+                "vector": None,
+                "buffer": self.buffer_summary(),
+            }
+        pos = self.next_deliver
+        if not self.token_done[pos]:
+            return {
+                "status": "waiting",
+                "position": pos,
+                "vector": None,
+                "buffer": self.buffer_summary(),
+            }
+        assert not self.delivered[pos], "每个位置只能交付一次"
+        assert self.admitted[pos], "已合成的位置必然已占位"
+        vector = self.y[pos].copy()
+        self.delivered[pos] = True
+        self.next_deliver += 1
+        record = {
+            "seq": len(self.delivery_log) + 1,
+            "position": pos,
+            "vector": vector,
+            "round_synthesized": next(
+                (r["round"] for r in self.rounds if pos in r["newly_completed_tokens"]), None
+            ),
+        }
+        self.delivery_log.append(record)
+        return {
+            "status": "delivered",
+            "position": pos,
+            "vector": vector,
+            "seq": record["seq"],
+            "round_synthesized": record["round_synthesized"],
+            "buffer": self.buffer_summary(),
+        }
 
     # -- 序列化 --------------------------------------------------------------
     def to_dict(self, whatif: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -622,7 +796,9 @@ class MoEEngine:
                     }
                     for r in range(2)
                 ],
+                "admitted": self.admitted[i],
                 "done": self.token_done[i],
+                "delivered": self.delivered[i],
                 "output": [round(float(v), 6) for v in self.y[i]] if self.token_done[i] else None,
             })
         return {
@@ -660,6 +836,28 @@ class MoEEngine:
             "tokens": tokens,
             "card_totals": self.card_totals,
             "queue_lengths": self.queue_lengths(),
+            "buffer": self.buffer_summary(),
+            "delivery": {
+                "next_position": self.next_deliver if self.next_deliver < self.b else None,
+                "delivered_count": self.next_deliver,
+                "total": self.b,
+                "delivered_positions": [rec["position"] for rec in self.delivery_log],
+                "last": None if not self.delivery_log else {
+                    "seq": self.delivery_log[-1]["seq"],
+                    "position": self.delivery_log[-1]["position"],
+                    "round_synthesized": self.delivery_log[-1]["round_synthesized"],
+                    "vector": [round(float(v), 6) for v in self.delivery_log[-1]["vector"]],
+                },
+                "history": [
+                    {
+                        "seq": rec["seq"],
+                        "position": rec["position"],
+                        "round_synthesized": rec["round_synthesized"],
+                        "vector": [round(float(v), 6) for v in rec["vector"]],
+                    }
+                    for rec in self.delivery_log
+                ],
+            },
             "integrity": {
                 "total_tasks": self.total_tasks,
                 "executed": executed,
@@ -667,6 +865,11 @@ class MoEEngine:
                 "no_duplicate": executed == unique,
                 "complete": self.done,
                 "all_once": self.done and executed == unique == self.total_tasks,
+                "all_delivered_once": (
+                    self.next_deliver == self.b
+                    and len(self.delivery_log) == self.b
+                    and sorted(rec["position"] for rec in self.delivery_log) == list(range(self.b))
+                ),
             },
             "final_diff": self.final_diff,
             "whatif": whatif,
