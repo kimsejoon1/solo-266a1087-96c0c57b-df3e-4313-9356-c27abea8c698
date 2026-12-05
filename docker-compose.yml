@@ -1,0 +1,12 @@
+services:
+  moe-expert-parallel-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: moe-expert-parallel-demo:latest
+    container_name: moe-expert-parallel-demo
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+    restart: unless-stopped

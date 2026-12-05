@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MoE 专家并行试跑台 · Flask + NumPy</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">MoE</div>
+      <div>
+        <h1>专家并行试跑台</h1>
+        <p>固定门控 · 4 个等大专家网络 · 3 张模拟卡 · 副本编排与分轮派发</p>
+      </div>
+    </div>
+    <div class="topbadges">
+      <span class="badge badge-dark">Flask</span>
+      <span class="badge badge-dark">NumPy 真实前向</span>
+      <span class="badge badge-dark">top-2 门控</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- ① 配置 -->
+  <section class="card" id="setupCard">
+    <div class="card-h">
+      <h2>① 输入 token 特征与并行配置</h2>
+      <span class="hint">内置固定门控与倾斜样例，也可粘贴自己的 8 维特征</span>
+    </div>
+    <div class="setup-grid">
+      <div class="input-col">
+        <label class="field-label" for="featuresText">Token 特征（每行 8 个数字，逗号 / 空格分隔；也接受 JSON 二维数组）</label>
+        <textarea id="featuresText" class="features-text" spellcheck="false"
+          placeholder="0.12, -0.34, 0.56, ...（共 8 个数）&#10;..."></textarea>
+        <div class="sample-row">
+          <button type="button" class="btn btn-sample" data-sample="skewed">📈 载入倾斜样例（24）</button>
+          <button type="button" class="btn btn-sample" data-sample="balanced">⚖️ 均衡样例（24）</button>
+          <button type="button" class="btn btn-sample" data-sample="mini">🧪 迷你样例（8）</button>
+        </div>
+        <div id="parseError" class="error-box" hidden></div>
+      </div>
+
+      <div class="config-col">
+        <div class="field-label">三张模拟卡 · 每轮 token-专家对数上限</div>
+        <div class="cap-grid">
+          <div class="cap-editor" data-card="0">
+            <div class="cap-head">
+              <span class="card-dot" style="--cc:var(--c0)"></span>
+              <span>模拟卡 0</span>
+              <span class="cap-readout"><b id="capVal0">4</b> 对/轮</span>
+            </div>
+            <div class="cap-input-row">
+              <input type="range" id="capRange0" min="1" max="12" step="1" value="4" aria-label="卡0每轮上限滑块">
+              <input type="number" id="capNum0" class="cap-num" min="1" max="24" step="1" value="4" aria-label="卡0每轮上限数字">
+            </div>
+          </div>
+          <div class="cap-editor" data-card="1">
+            <div class="cap-head">
+              <span class="card-dot" style="--cc:var(--c1)"></span>
+              <span>模拟卡 1</span>
+              <span class="cap-readout"><b id="capVal1">4</b> 对/轮</span>
+            </div>
+            <div class="cap-input-row">
+              <input type="range" id="capRange1" min="1" max="12" step="1" value="4" aria-label="卡1每轮上限滑块">
+              <input type="number" id="capNum1" class="cap-num" min="1" max="24" step="1" value="4" aria-label="卡1每轮上限数字">
+            </div>
+          </div>
+          <div class="cap-editor" data-card="2">
+            <div class="cap-head">
+              <span class="card-dot" style="--cc:var(--c2)"></span>
+              <span>模拟卡 2</span>
+              <span class="cap-readout"><b id="capVal2">4</b> 对/轮</span>
+            </div>
+            <div class="cap-input-row">
+              <input type="range" id="capRange2" min="1" max="12" step="1" value="4" aria-label="卡2每轮上限滑块">
+              <input type="number" id="capNum2" class="cap-num" min="1" max="24" step="1" value="4" aria-label="卡2每轮上限数字">
+            </div>
+          </div>
+        </div>
+
+        <div class="copies-block">
+          <div class="field-label">专家权重总份数（配额 4～6 份）</div>
+          <div class="segmented" id="copiesSeg" role="group" aria-label="专家权重总份数">
+            <button type="button" class="seg active" data-copies="4">4 份（基础）</button>
+            <button type="button" class="seg" data-copies="5">5 份（+1 副本）</button>
+            <button type="button" class="seg" data-copies="6">6 份（+2 副本）</button>
+          </div>
+          <p class="hint">硬约束：4 个专家各至少驻留 1 份；每张卡最多驻留 2 份。规划器按门控负载枚举最优驻留与分片。</p>
+        </div>
+
+        <button id="applyBtn" class="btn btn-primary btn-block btn-lg" type="button">应用配置并重建试跑</button>
+        <p id="configSummary" class="config-summary">正在初始化…</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ② 推进控制 -->
+  <section class="card control-card">
+    <div class="control-top">
+      <div class="round-status">
+        <div class="round-big">第 <span id="roundNo">0</span> 轮</div>
+        <div id="runStatus" class="status-pill status-idle">尚未推进</div>
+      </div>
+      <div class="progress-stack">
+        <div class="progress-line">
+          <span class="progress-label">贡献任务</span>
+          <div class="progress track"><div id="pairProgressBar" class="fill fill-indigo"></div></div>
+          <span class="progress-text" id="pairProgressText">0 / 0</span>
+        </div>
+        <div class="progress-line">
+          <span class="progress-label">Token 合成</span>
+          <div class="progress track"><div id="tokenProgressBar" class="fill fill-green"></div></div>
+          <span class="progress-text" id="tokenProgressText">0 / 0</span>
+        </div>
+      </div>
+    </div>
+    <div class="action-grid">
+      <button id="stepBtn" class="btn btn-primary" type="button">▶ 推进一轮</button>
+      <button id="pause0Btn" class="btn btn-warn" type="button">⏸ 暂停卡 0 并推进</button>
+      <button id="pause1Btn" class="btn btn-warn" type="button">⏸ 暂停卡 1 并推进</button>
+      <button id="pause2Btn" class="btn btn-warn" type="button">⏸ 暂停卡 2 并推进</button>
+      <button id="runBtn" class="btn btn-success" type="button">⏩ 运行至完成</button>
+      <button id="resetBtn" class="btn btn-ghost" type="button">↺ 重置进度</button>
+    </div>
+    <div id="pauseBanner" class="pause-banner" hidden></div>
+    <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。</p>
+  </section>
+
+  <!-- ③ 概览三栏 -->
+  <section class="overview-grid">
+    <div class="card">
+      <div class="card-h">
+        <h2>② 固定门控路由</h2>
+        <span class="hint" id="skewHint"></span>
+      </div>
+      <div id="routingBars" class="routing-bars"></div>
+      <p class="hint" id="routingFoot"></p>
+    </div>
+
+    <div class="card">
+      <div class="card-h">
+        <h2>③ 副本驻留地图</h2>
+        <span class="hint">权重份数 / 卡</span>
+      </div>
+      <div id="placementMap" class="placement-map"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-h">
+        <h2>④ 增加副本的收益</h2>
+        <span class="hint">同特征 · 同卡上限 · 无暂停</span>
+      </div>
+      <div id="whatifBox" class="whatif-box"></div>
+    </div>
+  </section>
+
+  <!-- ④ 轮次记录 -->
+  <section class="card">
+    <div class="card-h">
+      <h2>⑤ 分轮派发记录 — 各卡每轮实际处理量</h2>
+      <span class="hint">点击任意轮次行展开 token-专家任务明细（每项贡献仅出现一次）</span>
+    </div>
+    <div class="table-scroll" id="roundTableWrap">
+      <table class="round-table">
+        <thead>
+          <tr>
+            <th class="col-round">轮次</th>
+            <th class="col-event">事件</th>
+            <th>模拟卡 0</th>
+            <th>模拟卡 1</th>
+            <th>模拟卡 2</th>
+            <th>本轮 pair</th>
+            <th>累计贡献</th>
+            <th>新合成位置</th>
+          </tr>
+        </thead>
+        <tbody id="roundTbody"></tbody>
+      </table>
+      <div id="roundEmpty" class="empty-state">还没有推进记录，点击「推进一轮」开始。</div>
+    </div>
+  </section>
+
+  <!-- ⑤ Token 结果 -->
+  <section class="card">
+    <div class="card-h">
+      <h2>⑥ 每个输入位置的门控合成输出</h2>
+      <span class="hint">两个 top-2 专家结果一收齐即加权合成并显示</span>
+    </div>
+    <div id="tokenGrid" class="token-grid"></div>
+  </section>
+
+  <!-- ⑥ 核对 -->
+  <section class="card verify-card">
+    <div class="card-h">
+      <h2>⑦ 与不限额单机前向核对</h2>
+      <button id="verifyBtn" class="btn btn-ghost btn-sm" type="button">重新核对</button>
+    </div>
+    <div id="verifyBox" class="verify-box">会话建立后，整批完成时自动核对。</div>
+    <div id="integrityBox" class="integrity-box"></div>
+  </section>
+
+  <!-- 说明 -->
+  <details class="card explain-card">
+    <summary>实现口径、调度规则与验证说明（点击展开）</summary>
+    <div class="explain-body">
+      <h3>计算口径</h3>
+      <ul>
+        <li>门控为固定线性层 <code>logits = X·W_gateᵀ + b_gate</code>（固定种子 + 正交主导分量），页面不训练、不改权重。</li>
+        <li>每个 token 选 logits 最大的 2 个专家；权重为两个选中 logit 经温度 1.6 的 softmax（和为 1）。</li>
+        <li>4 个专家等大：<code>Linear(8→16) → ReLU → Linear(16→8)</code>，每个专家 280 个参数，权重各自固定；每次派发都执行真实 NumPy 前向。</li>
+        <li>单机参考前向对每个 token 立即算完两个专家并按权重累加；分布式引擎在两个贡献到齐时按<b>相同累加顺序</b>合成，因此最终输出一致。</li>
+      </ul>
+      <h3>副本与调度</h3>
+      <ul>
+        <li>总份数 C∈{4,5,6} 满足：4 专家各 ≥1 份、每卡 ≤2 份、同卡不重复同一专家。规划器枚举全部合法方案，按路由负载与各卡 cap 做“任务水位填充”代理评分，选瓶颈轮数最小的方案（平局确定性排序）。</li>
+        <li>某专家有多份副本时，其 pair 任务在建会话时均衡归属到具体卡；每轮每张卡最多处理 cap 个任务，卡内按驻留专家轮转公平取任务。</li>
+        <li>暂停仅作用于指定卡的一个轮次；任务留在该卡队列，恢复后继续。任务 id 全局唯一，执行一次、入账一次。</li>
+      </ul>
+      <h3>如何运行</h3>
+      <ul>
+        <li>本地：<code>pip install -r requirements.txt</code> 后 <code>python app.py</code>，打开 http://localhost:8000 。</li>
+        <li>Docker：<code>docker compose up --build</code>，然后打开 http://localhost:8000 。</li>
+        <li>自动化核对：<code>python -m unittest discover -s tests -v</code> 与 <code>python scripts/verify_demo.py</code>。</li>
+      </ul>
+    </div>
+  </details>
+
+  <footer class="footer">
+    <span>MoE 专家并行试跑台 · Flask + NumPy</span>
+    <span>所有计算在本地进程内完成，无外部服务依赖</span>
+  </footer>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
